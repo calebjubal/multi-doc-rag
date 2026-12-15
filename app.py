@@ -1,201 +1,101 @@
+import io
+from pathlib import Path
+
 import streamlit as st
 from dotenv import load_dotenv
-from PyPDF2 import PdfReader
-from langchain_text_splitters import CharacterTextSplitter
-from langchain_community.vectorstores import FAISS
-from langchain_classic.memory import ConversationBufferMemory
-from langchain_classic.chains.conversational_retrieval.base import ConversationalRetrievalChain
-# from langchain_huggingface.embeddings import HuggingFaceEmbeddings
-from sentence_transformers import SentenceTransformer
-from langchain_huggingface import ChatHuggingFace, HuggingFaceEndpoint
-from htmlTemplates import css
-import os
-from langchain_cerebras import ChatCerebras
+
+import rag
+
+load_dotenv()
+SAMPLES = Path(__file__).parent / "samples"
+EXAMPLES = ["How many days can I work from home?", "What is the hotel limit per night?",
+            "Can I bring my dog to the office?"]
+
+st.set_page_config(page_title="Ask your documents", layout="centered")
+st.title("Ask your documents")
 
 
-# ---------------- EMBEDDINGS WRAPPER ---------------- #
-
-class SentenceTransformerEmbeddings:
-    def __init__(self, model_name: str):
-        self.model = SentenceTransformer(model_name)
-
-    def embed_documents(self, texts: list[str]) -> list[list[float]]:
-        return self.model.encode(texts, convert_to_numpy=True).tolist()
-
-    def embed_query(self, text: str) -> list[float]:
-        return self.model.encode(text, convert_to_numpy=True).tolist()
-
-    def __call__(self, text: str) -> list[float]:
-        return self.embed_query(text)
+@st.cache_resource(show_spinner="Loading the search model...")
+def embedder():
+    return rag.load_embedder()
 
 
-# ---------------- PDF + TEXT UTILS ---------------- #
-
-def get_pdf_text(pdf_docs):
-    text = ""
-    for pdf in pdf_docs:
-        pdf_reader = PdfReader(pdf)
-        for page in pdf_reader.pages:
-            text += page.extract_text() or ""
-    return text
-
-
-def get_text_chunks(text):
-    text_splitter = CharacterTextSplitter(
-        separator="\n",
-        chunk_size=1000,
-        chunk_overlap=200,
-        length_function=len
-    )
-    return text_splitter.split_text(text)
+@st.cache_resource(show_spinner="Reading documents...", max_entries=5)
+def build_index(files):
+    passages, skipped = [], []
+    for name, data in files:
+        try:
+            passages += rag.read_file(name, io.BytesIO(data))
+        except Exception as error:  # one unreadable file must not block the others
+            skipped.append(f"{name}: {error}")
+    return (rag.Index(passages, embedder()) if passages else None), len(passages), skipped
 
 
-def get_vectorstore(text_chunks):
-    embeddings = SentenceTransformerEmbeddings("BAAI/bge-base-en-v1.5")
-    return FAISS.from_texts(texts=text_chunks, embedding=embeddings)
+def show_sources(sources):
+    if sources:
+        with st.expander("Sources: " + "; ".join(dict.fromkeys(p.source for _, p in sources))):
+            for n, p in sources:
+                st.markdown(f"**[{n}] {p.source}**")
+                st.text(p.text)
 
 
-# ---------------- LLM + CHAIN ---------------- #
+with st.sidebar:
+    st.subheader("Documents")
+    uploads = st.file_uploader("PDF, TXT or MD", type=["pdf", "txt", "md"], accept_multiple_files=True)
+    if uploads:
+        files = tuple((u.name, u.getvalue()) for u in uploads)
+    else:
+        files = tuple((p.name, p.read_bytes()) for p in sorted(SAMPLES.glob("*.pdf")))
+        st.caption("Using two sample policies from a fictional company.")
+    index, count, skipped = build_index(files)
+    for message in skipped:
+        st.warning(f"Skipped {message}")
+    st.caption(f"{len(files) - len(skipped)} documents, {count} passages")
+    if not rag.has_llm():
+        st.info("No AI key set, so answers are the matching passages, word for word.")
+    if st.button("Clear chat"):
+        st.session_state.pop("chat", None)
 
-def get_conversation_chain(vectorstore):
-    # llm = HuggingFaceEndpoint(
-    #     repo_id="deepseek-ai/DeepSeek-R1-0528",
-    #     task="text-generation",
-    #     max_new_tokens=512,
-    #     do_sample=False,
-    #     repetition_penalty=1.03,
-    #     provider="auto",
-    # )
+if index is None:
+    st.error("None of these files contain readable text.")
+    st.stop()
+if st.session_state.get("files") != files:  # a new set of documents starts a new chat
+    st.session_state["files"], st.session_state["chat"] = files, []
+chat = st.session_state.setdefault("chat", [])
 
-    llm = ChatCerebras(
-        model="llama-3.3-70b",
-        api_key=os.getenv("CEREBRAS_API_KEY"),
-        temperature=0.7,
-        max_tokens=1024,
-    )
+picked = None
+if not chat:
+    st.write("Every answer shows the file and page it came from.")
+    if not uploads:
+        for example in EXAMPLES:
+            if st.button(example):
+                picked = example
+for turn in chat:
+    with st.chat_message(turn["role"]):
+        st.markdown(turn["content"])
+        show_sources(turn.get("sources"))
 
-    # chat_model = ChatHuggingFace(llm=llm)
-
-    memory = ConversationBufferMemory(
-        memory_key="chat_history",
-        return_messages=True
-    )
-
-    return ConversationalRetrievalChain.from_llm(
-        # llm=chat_model,
-        llm=llm,
-        retriever=vectorstore.as_retriever(),
-        memory=memory
-    )
-
-
-# ---------------- RESPONSE PARSER ---------------- #
-
-def split_thinking_and_answer(text: str):
-    thinking = ""
-    answer = text
-
-    if "<think>" in text and "</think>" in text:
-        start = text.find("<think>") + len("<think>")
-        end = text.find("</think>")
-        thinking = text[start:end].strip()
-        answer = text[end + len("</think>"):].strip()
-
-    note_marker = "*(Note:"
-    if note_marker in answer:
-        answer = answer.split(note_marker)[0].strip()
-
-    return thinking, answer
-
-
-# ---------------- CHAT HANDLER ---------------- #
-
-def handle_user_input(user_question):
+question = st.chat_input("Ask a question") or picked
+if question:
     with st.chat_message("user"):
-        st.markdown(user_question)
-
+        st.markdown(question)
+    # Short follow-ups ("and for managers?") only make sense with the question before them.
+    previous = [t["content"] for t in chat if t["role"] == "user"][-1:]
+    passages = index.search(question)
+    if not passages and previous and len(question.split()) <= 5:
+        passages = index.search(f"{previous[0]} {question}")
     with st.chat_message("assistant"):
-        response = st.session_state.conversation.invoke(
-            {"question": user_question}
-        )
-
-        st.session_state.chat_history = response["chat_history"]
-
-        thinking, answer = split_thinking_and_answer(
-            response["chat_history"][-1].content
-        )
-
-        if thinking:
-            with st.expander("Thinking"):
-                st.write(thinking)
-
-        st.write(answer)
-
-
-# ---------------- MAIN APP ---------------- #
-
-def main():
-    load_dotenv()
-    st.set_page_config(page_title="Chat with Docs", layout="wide")
-    st.write(css, unsafe_allow_html=True)
-
-    if "conversation" not in st.session_state:
-        st.session_state.conversation = None
-
-    if "chat_history" not in st.session_state:
-        st.session_state.chat_history = None
-
-    st.header("Chat with multiple Documents 📚")
-
-    # -------- CHAT AREA (ALWAYS RENDERED) -------- #
-    chat_container = st.container()
-
-    with chat_container:
-        if st.session_state.chat_history:
-            for i, message in enumerate(st.session_state.chat_history):
-                if i % 2 == 0:
-                    with st.chat_message("user"):
-                        st.markdown(message.content)
-                else:
-                    thinking, answer = split_thinking_and_answer(message.content)
-                    with st.chat_message("assistant"):
-                        if thinking:
-                            with st.expander("Thinking"):
-                                st.write(thinking)
-                        st.write(answer)
+        if not rag.has_llm():
+            text = passages[0].text if passages else rag.NOT_FOUND
+            sources = list(enumerate(passages[:1], 1))
         else:
-            # Spacer so input stays at bottom even with no messages
-            st.markdown(
-                "<div style='height: 60vh'></div>",
-                unsafe_allow_html=True
-            )
-
-    # -------- INPUT (ALWAYS LAST) -------- #
-    user_question = st.chat_input("Ask a question about your documents")
-    if user_question and st.session_state.conversation:
-        handle_user_input(user_question)
-
-    # -------- SIDEBAR -------- #
-    with st.sidebar:
-        st.subheader("Your documents")
-        pdf_docs = st.file_uploader(
-            "Upload your documents here",
-            accept_multiple_files=True
-        )
-
-        if st.button("Process") and pdf_docs:
-            with st.spinner("Processing"):
-
-                raw_text = get_pdf_text(pdf_docs)
-
-                text_chunks = get_text_chunks(raw_text)
-
-                vectorstore = get_vectorstore(text_chunks)
-                
-                st.session_state.conversation = get_conversation_chain(vectorstore)
-
-                st.success("Documents processed successfully!")
-
-
-if __name__ == "__main__":
-    main()
+            history = [{"role": t["role"], "content": t["content"]} for t in chat[-6:]]
+            try:
+                with st.spinner("Reading the passages..."):
+                    text, sources = rag.answer(question, passages, history)
+            except Exception as error:
+                st.error(f"The AI provider returned an error ({type(error).__name__}). Check your key and model.")
+                st.stop()
+        st.markdown(text)
+        show_sources(sources)
+    chat += [{"role": "user", "content": question}, {"role": "assistant", "content": text, "sources": sources}]
